@@ -1,5 +1,6 @@
 """Check the davinci source overlay and the Android recovery ramdisk."""
 import gzip
+import hashlib
 from pathlib import Path
 import struct
 import subprocess
@@ -9,6 +10,11 @@ RELEASE = "17"
 PATCH = "2026-12-01"
 VENDOR_PATCH = "2021-10-01"
 LIMIT = 67108864
+PREBUILTS = {
+    "Image.gz": "538af8f16e0b9a78b57a85f9f8fde25fd00c1bc5dbdcdde9ce0903ad7bddeeb0",
+    "dtbo.img": "fba31ce408920bafcaedddc9bef45ce7d908381ebc5130baa65ab766dcc65550",
+    "dtb/davinci.dtb": "fb7cbb256235704bbd2bf4c0cae1af4bd534303932c0230a1f76830221312fb8",
+}
 
 
 def require(condition, message):
@@ -36,13 +42,18 @@ def check_tree(tree):
         "PLATFORM_SECURITY_PATCH": PATCH,
         "VENDOR_SECURITY_PATCH": VENDOR_PATCH,
         "BOARD_RECOVERYIMAGE_PARTITION_SIZE": str(LIMIT),
+        "BOARD_BOOTIMG_HEADER_VERSION": "2",
+        "BOARD_INCLUDE_RECOVERY_DTBO": "true",
+        "BOARD_INCLUDE_DTB_IN_BOOTIMG": "true",
         "TW_USE_FSCRYPT_POLICY": "2",
         "TW_INCLUDE_FBE_METADATA_DECRYPT": "true",
     }
     for name, value in flags.items():
         require(f"{name} := {value}" in board, f"Check {name}")
     check_fstab((tree / "recovery/root/system/etc/recovery.fstab").read_text())
-    require((tree / "prebuilt/Image.gz").stat().st_size > 1000000, "Missing kernel")
+    for name, digest in PREBUILTS.items():
+        data = (tree / "prebuilt" / name).read_bytes()
+        require(hashlib.sha256(data).hexdigest() == digest, f"Unexpected {name}")
     print("Device configuration validated")
 
 
@@ -66,13 +77,35 @@ def ramdisk_files(data):
     raise SystemExit("Missing CPIO trailer")
 
 
+def check_layout(image):
+    def align(size):
+        return (size + 4095) // 4096 * 4096
+
+    kernel, ka, ramdisk, ra, second, _, tags, page, version = struct.unpack_from("<9I", image, 8)
+    overlay, offset, header, dtb, addr = struct.unpack_from("<IQIIQ", image, 1632)
+    require((version, header, page, second) == (2, 1660, 4096, 0), "Expected davinci v2 layout")
+    require((ka, ra, tags, addr) == (0x8000, 0x1000000, 0x100, 0x1f00000), "Wrong load addresses")
+    start = page + align(kernel)
+    require(ramdisk and offset == start + align(ramdisk), "Wrong recovery DTBO offset")
+    base = offset + align(overlay)
+    parts = {
+        "Image.gz": image[page:page + kernel],
+        "dtbo.img": image[offset:offset + overlay],
+        "dtb/davinci.dtb": image[base:base + dtb],
+    }
+    for name, data in parts.items():
+        require(hashlib.sha256(data).hexdigest() == PREBUILTS[name], f"Wrong packaged {name}")
+        print(name, len(data), "bytes, matched original")
+    require(image[-64:-60] == b"AVBf", "Missing AVB footer")
+    return start, ramdisk
+
+
 def check_image(path):
     image = path.read_bytes()
     require(4096 < len(image) <= LIMIT and image[:8] == b"ANDROID!", "Invalid recovery size or magic")
-    kernel, _, ramdisk, _, _, _, _, page, version, os_field = struct.unpack_from("<10I", image, 8)
-    require(page == 4096 and version in (1, 2) and kernel and ramdisk, "Unexpected boot layout")
+    start, ramdisk = check_layout(image)
+    version, os_field = struct.unpack_from("<II", image, 40)
     print(f"Header v{version}, image {len(image)} bytes, OS field {os_field:#x}")
-    start = page + ((kernel + page - 1) // page) * page
     raw = image[start:start + ramdisk]
     require(len(raw) == ramdisk, "Incomplete ramdisk")
     if raw.startswith(b"\x1f\x8b"):
