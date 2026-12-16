@@ -1,0 +1,100 @@
+name: Build davinci recovery
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
+      - 'device/**'
+      - 'verify.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: davinci-recovery
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    env:
+      TREE_REV: f0ab6cd82e2f5f44bbf8ce14a2aa4ecf91e4e492
+      MANIFEST_REV: 6dc117d9cbd08430daa16db2013560e1c4017fa8
+      SOURCE: ${{ github.workspace }}/android
+      REPORT: ${{ github.workspace }}/report
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Prepare ephemeral Ubuntu runner
+        run: |
+          mkdir -p "$SOURCE" "$REPORT"
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends git-lfs bc bison build-essential ccache curl flex g++-multilib gcc-multilib gperf imagemagick lib32ncurses-dev lib32readline-dev lib32z1-dev libelf-dev lz4 libncurses5 libncurses5-dev libssl-dev libxml2-utils lzop python-is-python3 rsync squashfs-tools unzip xsltproc zip zlib1g-dev cpio
+          curl -fsSL --retry 3 https://storage.googleapis.com/git-repo-downloads/repo -o "$RUNNER_TEMP/repo"
+          chmod +x "$RUNNER_TEMP/repo"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          git config --global user.name 'Recovery CI'
+          git config --global user.email 'recovery-ci@example.invalid'
+          git config --global url.https://github.com/.insteadOf git://github.com/
+          git lfs install
+          df -h "$SOURCE"
+
+      - name: Assemble dynamic device tree
+        run: |
+          device="$SOURCE/device/xiaomi/davinci"
+          git clone --depth=1 --branch twrp-12.1-dynamic https://github.com/adi8900/twrp_device_xiaomi_davinci.git "$device"
+          test "$(git -C "$device" rev-parse HEAD)" = "$TREE_REV"
+          cp -R device/xiaomi/davinci/. "$device/"
+          git -C "$device" diff > "$REPORT/device.patch"
+          python3 verify.py "$device"
+
+      - name: Synchronize minimal TWRP source
+        run: |
+          cd "$SOURCE"
+          repo init -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b twrp-12.1 --depth=1 --git-lfs --no-clone-bundle
+          test "$(git -C .repo/manifests rev-parse HEAD)" = "$MANIFEST_REV"
+          repo sync -c -j4 --no-tags --no-clone-bundle --retry-fetches=3 2>&1 | tee "$REPORT/sync.log"
+          repo manifest -r -o "$REPORT/manifest.xml"
+          test -f device/qcom/twrp-common/Android.mk || test -f device/qcom/twrp-common/Android.bp
+          df -h .
+
+      - name: Compile recoveryimage
+        shell: bash
+        run: |
+          cd "$SOURCE"
+          export ALLOW_MISSING_DEPENDENCIES=true
+          source build/envsetup.sh
+          lunch twrp_davinci-eng
+          test "$(get_build_var TARGET_DEVICE)" = davinci
+          m -j2 recoveryimage 2>&1 | tee "$REPORT/build.log"
+
+      - name: Validate packaged image and generate checksums
+        run: |
+          image="$SOURCE/out/target/product/davinci/recovery.img"
+          python3 verify.py "$SOURCE/device/xiaomi/davinci" "$image" | tee "$REPORT/verification.txt"
+          mkdir -p dist
+          cp "$image" dist/twrp-davinci-pixelos17-experimental.img
+          cd dist
+          sha256sum *.img > SHA256SUMS
+
+      - name: Save verified experimental image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: twrp-davinci-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Save diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: report/
+          retention-days: 7
